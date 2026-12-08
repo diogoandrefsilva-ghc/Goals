@@ -15,7 +15,11 @@
 //                          (fire-and-forget)
 //   'resultado_jogo'      guardarEdicao() → avisa TODOS os dispositivos
 //                          subscritos quando o resultado de um jogo fecha
-//                          pela primeira vez (fire-and-forget). O texto é
+//                          pela primeira vez (fire-and-forget). Também vem
+//                          dos resultados AUTOMÁTICOS (`calendario-sporting`,
+//                          modo "resultados", pelo pg_cron), com a service
+//                          role no Authorization — aí a lista `dividas` é
+//                          calculada lá, com a mesma conta. O texto é
 //                          personalizado por amigo: quem está ligado a um
 //                          login (`goals.user_amigos`) e ainda deve leva
 //                          "Sporting 3-1 Benfica - Deves 2€" (só este jogo)
@@ -24,6 +28,10 @@
 //                          (por NOME de amigo, calculada em `dividaAmigo()`)
 //                          já pronta — o servidor só resolve o email de
 //                          cada amigo e escolhe o texto, nunca faz contas.
+//   'resultado_manual'    só os resultados automáticos (service role) → avisa
+//                          o ADMIN quando desistem de um jogo e é preciso
+//                          lançá-lo à mão (marcador num formato desconhecido,
+//                          adversário diferente no FotMob).
 //   'pagamento_marcado'   pjSet()/marcarTodos()/desmarcarTodos()/
 //                          toggleEstouroPago() → avisa cada amigo quando o
 //                          admin marca/desmarca um pagamento DIRETAMENTE
@@ -282,6 +290,7 @@ type Tipo =
   | "pagamento_declarado"
   | "pagamento_aprovado"
   | "resultado_jogo"
+  | "resultado_manual"
   | "pagamento_marcado";
 
 type Mudanca = {
@@ -309,7 +318,11 @@ Deno.serve(async (req) => {
 
   try {
     const auth = req.headers.get("Authorization") ?? "";
-    const emailChamador = await emailDoToken(auth);
+    // Chamada INTERNA com a service role: os resultados automáticos da
+    // `calendario-sporting` (pg_cron). Conta como o admin, mas SÓ para
+    // 'resultado_jogo' e 'resultado_manual' — os únicos avisos que ela manda.
+    const interno = !!SB_SRV && auth.replace(/^Bearer\s+/i, "").trim() === SB_SRV;
+    const emailChamador = interno ? ADMIN_EMAIL : await emailDoToken(auth);
     if (!emailChamador) return json({ error: "não autorizado" }, 403);
 
     const { tipo, email, amigo, valor, jogos, adversario, resultado, local, mudancas, lembrete, dividas } =
@@ -327,6 +340,28 @@ Deno.serve(async (req) => {
         dividas?: Divida[];
       };
 
+    if (interno && tipo !== "resultado_jogo" && tipo !== "resultado_manual") {
+      return json({ error: "não autorizado" }, 403);
+    }
+
+    // 'resultado_manual': os resultados automáticos desistiram de um jogo
+    // (marcador num formato desconhecido, adversário diferente no FotMob…) —
+    // avisa SÓ o admin para o lançar à mão. Só chamada interna.
+    if (tipo === "resultado_manual") {
+      if (!interno) return json({ error: "não autorizado" }, 403);
+      const payload = {
+        title: "⚠️ Resultado por lançar",
+        body: `Não consegui lançar sozinho o resultado vs ${adversario || "?"} — lança-o à mão` +
+          (resultado ? ` (${String(resultado).slice(0, 120)})` : ""),
+        url: "/Goals/",
+      };
+      const notifId = await registarNotificacao(tipo, "admin", payload);
+      const subs = await subscriptionsDe([ADMIN_EMAIL]);
+      const res = await enviarParaSubs(subs, JSON.stringify(payload));
+      if (res.enviados > 0) await marcarEnviado(notifId);
+      return json(res);
+    }
+
     // 'pedido_acesso': único caso em que NÃO se exige allowed_users — é
     // precisamente quem ainda não tem acesso que dispara isto.
     if (tipo === "pedido_acesso") {
@@ -342,7 +377,7 @@ Deno.serve(async (req) => {
       return json(res);
     }
 
-    if (!(await estaAutorizado(emailChamador))) return json({ error: "não autorizado" }, 403);
+    if (!interno && !(await estaAutorizado(emailChamador))) return json({ error: "não autorizado" }, 403);
 
     if (tipo === "pagamento_declarado") {
       const val = (Number(valor) || 0).toFixed(2);
