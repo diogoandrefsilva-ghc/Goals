@@ -1378,6 +1378,32 @@ function simClube(a: string, b: string): number {
   const d1 = hit(ta, tb) / ta.length, d2 = hit(tb, ta) / tb.length;
   return Math.max(d1, d2) * 0.6 + Math.min(d1, d2) * 0.4;
 }
+/* É a service role? O pg_cron manda a da Vault (`service_role_key`), que é o
+   JWT antigo (`eyJ…`, role service_role); o `SUPABASE_SERVICE_ROLE_KEY` desta
+   função pode já ser a chave nova (`sb_secret_…`) — a igualdade simples falhava
+   (403, 08/12/2026). Por isso: igual à do ambiente, OU um JWT que diga
+   `role: service_role` E que o próprio Auth aceite numa rota só de admin
+   (listar utilizadores). Não se confia só no claim nem no `verify_jwt` da
+   gateway — é o servidor que confirma a assinatura. */
+async function ehServiceRole(bearer: string, signal: AbortSignal): Promise<boolean> {
+  if (!bearer) return false;
+  if (bearer === SB_SRV) return true;
+  const partes = bearer.split(".");
+  if (partes.length !== 3) return false;
+  try {
+    const b64 = partes[1].replace(/-/g, "+").replace(/_/g, "/");
+    const claims = JSON.parse(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)));
+    if (claims?.role !== "service_role") return false;
+    const r = await fetch(`${SB_URL}/auth/v1/admin/users?page=1&per_page=1`, {
+      headers: { apikey: bearer, Authorization: `Bearer ${bearer}` },
+      signal,
+    });
+    await r.body?.cancel().catch(() => {});
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
 async function sbLer(caminho: string, signal: AbortSignal): Promise<any[] | null> {
   try {
     const r = await fetch(`${SB_URL}/rest/v1/${caminho}`, { headers: SB_SRV_HEADERS, signal });
@@ -1569,7 +1595,7 @@ Deno.serve(async (req) => {
     // (ver `lancarResultados`). Nunca vem do browser — a service role não
     // está em nenhuma app; o JWT do admin continua a cair no caminho normal.
     const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
-    if (bearer && bearer === SB_SRV) {
+    if (await ehServiceRole(bearer, ctrl.signal)) {
       quem = "automatico";
       const body = await req.json().catch(() => ({}));
       if (body?.modo !== "resultados") return json({ error: "modo desconhecido" }, 400);
