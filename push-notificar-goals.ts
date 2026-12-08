@@ -320,7 +320,7 @@ Deno.serve(async (req) => {
     const auth = req.headers.get("Authorization") ?? "";
     // Chamada INTERNA com a service role: os resultados automáticos da
     // `calendario-sporting` (pg_cron). Conta como o admin, mas SÓ para
-    // 'resultado_jogo' — é o único aviso que essa função manda.
+    // 'resultado_jogo' e 'resultado_manual' — os únicos avisos que ela manda.
     const interno = !!SB_SRV && auth.replace(/^Bearer\s+/i, "").trim() === SB_SRV;
     const emailChamador = interno ? ADMIN_EMAIL : await emailDoToken(auth);
     if (!emailChamador) return json({ error: "não autorizado" }, 403);
