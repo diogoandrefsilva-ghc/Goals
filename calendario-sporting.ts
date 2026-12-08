@@ -57,7 +57,10 @@
 // provisórias (ver `jogosDoFotmob`), a IA engana-se, e as datas aqui mexem em
 // dinheiro.
 //
-// Só o admin pode chamar (o email é o mesmo nas duas apps).
+// Só o admin pode chamar (o email é o mesmo nas duas apps). A única exceção
+// é o `modo: "resultados"` (08/12/2026): os resultados automáticos, chamados
+// pelo pg_cron com a service role — ver `lancarResultados` e
+// db/resultados-auto.sql. Esse grava SEM confirmação, por decisão do dono.
 //
 // Cada chamada deixa rasto em `goals.sync_log` (ver registar()): é o que
 // permite despistar uma falha depois de acontecer, sem depender de apanhar o
@@ -289,7 +292,7 @@ const semAcentos = (s: string) =>
   String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 // "20261107T203000Z" (UTC) → data e hora de Lisboa. Sem "Z" assume-se que já
 // é hora local; só com a data (VALUE=DATE) fica sem hora.
-function quandoIcs(v: string): { data: string; hora: string | null } | null {
+function quandoIcs(v: string): { data: string; hora: string | null; inicio?: string } | null {
   let m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(v.trim());
   if (m) {
     const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
@@ -298,7 +301,9 @@ function quandoIcs(v: string): { data: string; hora: string | null } | null {
       timeZone: "Europe/Lisbon", year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", hourCycle: "h23",
     }).formatToParts(d).forEach((x) => { p[x.type] = x.value; });
-    return { data: `${p.year}-${p.month}-${p.day}`, hora: `${p.hour}:${p.minute}` };
+    // `inicio` (instante UTC) só quando o feed o dá em UTC — é o relógio dos
+    // resultados automáticos (`lancarResultados`).
+    return { data: `${p.year}-${p.month}-${p.day}`, hora: `${p.hour}:${p.minute}`, inicio: d.toISOString() };
   }
   m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})/.exec(v.trim());
   if (m) return { data: `${m[1]}-${m[2]}-${m[3]}`, hora: `${m[4]}:${m[5]}` };
@@ -333,7 +338,14 @@ function jogosDoIcs(txt: string, epoca: string): {
     if (AMIGAVEL.test(compFonte)) { amigaveis++; continue; }
     const competicao = COMP_FOTMOB.find(([re]) => re.test(compFonte))?.[1] ?? "Outro";
     // "Casa - Fora (resultado)": tira-se o resultado e parte-se no " - ".
-    const resumo = desescapar(ev.SUMMARY?.valor ?? "").replace(/\s*\([^)]*\d[^)]*\)\s*$/, "");
+    // O que estava entre parênteses guarda-se (`marcadorFonte`/`marcador`,
+    // mais abaixo) para os resultados automáticos — ver `lancarResultados`.
+    // TODOS os parênteses do fim, não só o último: com "(1-1) (4-3)" apanhar
+    // só o último lia o desempate por penáltis como se fosse o resultado.
+    const sumario = desescapar(ev.SUMMARY?.valor ?? "");
+    const mPar = /(?:\s*\([^)]*\d[^)]*\))+\s*$/.exec(sumario);
+    const grupos = mPar ? [...mPar[0].matchAll(/\(([^)]*)\)/g)].map((x) => x[1].trim()) : [];
+    const resumo = mPar ? sumario.slice(0, mPar.index) : sumario;
     const lados = resumo.split(/\s+[-–]\s+/).map(limparEquipa);
     if (lados.length !== 2) { ignorados++; continue; }
     const emCasa = EH_SPORTING.test(lados[0]), fora = EH_SPORTING.test(lados[1]);
@@ -359,10 +371,27 @@ function jogosDoIcs(txt: string, epoca: string): {
     const uid = ev.UID?.valor || `${quando.data}|${adversario}`;
     if (vistos.has(uid)) continue;
     vistos.add(uid);
+    // Marcador: só "(X-Y)" limpo — dois números e mais nada. Qualquer outra
+    // coisa entre parênteses (penáltis escritos à parte, "AET", …) fica só em
+    // `marcadorFonte`, SEM `marcador`: os resultados automáticos não adivinham
+    // e deixam esse jogo para o admin. O FotMob escreve-o na ordem dele (casa -
+    // fora); aqui passa logo a "do Sporting" / "do adversário", e é com o
+    // `local` da APP que se volta a escrever o "2-1" (ver `lancarResultados`).
+    const mPlacar = grupos.length === 1 ? /^\s*(\d{1,2})\s*[-–:]\s*(\d{1,2})\s*$/.exec(grupos[0]) : null;
+    const marcador = mPlacar
+      ? {
+        sporting: Number(emCasa ? mPlacar[1] : mPlacar[2]),
+        adversario: Number(emCasa ? mPlacar[2] : mPlacar[1]),
+      }
+      : null;
+    // Campos novos são aditivos: a app e o SplitBill ignoram o que não conhecem.
     jogos.push({
       data: quando.data, hora: provisoria ? null : quando.hora, adversario, local,
       competicao, jornada: "", estadio, confirmado: !provisoria,
       ...(competicao === "Outro" && compFonte ? { competicaoFonte: compFonte.slice(0, 60) } : {}),
+      ...(grupos.length ? { marcadorFonte: grupos.join(") (").slice(0, 40) } : {}),
+      ...(marcador ? { marcador } : {}),
+      ...(quando.inicio ? { inicio: quando.inicio } : {}),
     });
   }
   jogos.sort((a, b) => `${a.data} ${a.hora ?? ""}`.localeCompare(`${b.data} ${b.hora ?? ""}`));
@@ -1293,6 +1322,228 @@ async function produzirCalendario(
   };
 }
 
+/* ══ RESULTADOS AUTOMÁTICOS (08/12/2026) ════════════════════════════════════
+   Quem chama é o `pg_cron` (db/resultados-auto.sql), NUNCA o browser: com a
+   service role no Authorization (a mesma da `push-retry-goals`, guardada na
+   Vault) e `{modo: "resultados", jogos: [{id, atraso_min}]}`. Quem decide
+   QUANDO é a BD (`goals.resultados_auto_devidos`): 2h10 depois do início nos
+   jogos que acabam aos 90' (Liga, fase de liga da Champions, primeiras mãos),
+   3h nos que podem ir a prolongamento/penáltis; e depois umas poucas
+   repetições espaçadas se o FotMob ainda não tiver o marcador.
+   Aqui, para cada jogo:
+     1. o jogo do FotMob no MESMO dia (o Sporting não joga dois no mesmo dia),
+        com o adversário a bater (`simClube`, a mesma regra do `_calSim` da
+        app) — senão fica para o admin;
+     2. o relógio outra vez, agora com a hora do FOTMOB: se o jogo mudou de
+        hora e a app ainda tem a antiga, não se lê um marcador a meio;
+     3. só um marcador "(X-Y)" limpo. Penáltis escritos de outra maneira, ou
+        qualquer coisa que não se perceba, ficam para o admin (`manual`). O
+        marcador do FotMob é o oficial — inclui o prolongamento e não inclui o
+        desempate por penáltis, que é exactamente a regra do pote (a final da
+        Taça 2024/25, 3-1 no prolongamento, está gravada com 3 golos; a final
+        da Taça da Liga, 1-1 e penáltis, com 1);
+     4. grava `resultado` + `golos` com `golos=is.null` no filtro (se o admin
+        o lançou à mão entretanto, não se mexe) — o "2-1" na ORIENTAÇÃO DA APP:
+        "adversário-Sporting" só quando `local` é Fora; Casa e Neutro levam o
+        Sporting primeiro (é assim que estão gravadas as finais), seja qual for
+        a ordem em que o FotMob pôs as equipas;
+     5. o mesmo aviso "⚽ Resultado fechado" que o modal de editar manda, com a
+        dívida de cada amigo calculada aqui (`dividasDoJogo`, a mesma conta
+        do `dividaAmigo()` da app).
+   O FotMob lê-se uma vez por época em cada chamada, e as chamadas só
+   acontecem em dias de jogo — muito abaixo do "6 em 6 horas" do feed em média.
+   Não vai para o `ia_uso`: não há IA nenhuma aqui. */
+type PedidoResultado = { id: number; atraso_min: number };
+function lerPedidosResultados(v: unknown): PedidoResultado[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .map((x: any) => ({ id: Number(x?.id), atraso_min: Number(x?.atraso_min) }))
+    .filter((x) => Number.isSafeInteger(x.id) && x.id > 0 && Number.isFinite(x.atraso_min) && x.atraso_min >= 90)
+    .slice(0, 20);
+}
+// Nome de clube reduzido ao essencial — o mesmo que o `_calNorm`/`_calSim` da
+// app, para os dois lados concordarem sobre o que é "o mesmo adversário".
+const normClube = (s: string) =>
+  semAcentos(s).replace(/[^a-z0-9]+/g, " ")
+    .replace(/\b(sporting|clube|club|de|do|da|dos|das|futebol|fc|sc|cf|sl|cd|ac|as|rc|ss|us|afc|cp|sad)\b/g, " ")
+    .replace(/\s+/g, " ").trim();
+function simClube(a: string, b: string): number {
+  const A = normClube(a), B = normClube(b);
+  if (!A || !B) return 0;
+  if (A === B) return 1;
+  const ta = A.split(" ").filter(Boolean), tb = B.split(" ").filter(Boolean);
+  const igual = (t: string, u: string) =>
+    t === u || (t.length >= 4 && u.startsWith(t)) || (u.length >= 4 && t.startsWith(u));
+  const hit = (x: string[], y: string[]) => x.filter((t) => y.some((u) => igual(t, u))).length;
+  const d1 = hit(ta, tb) / ta.length, d2 = hit(tb, ta) / tb.length;
+  return Math.max(d1, d2) * 0.6 + Math.min(d1, d2) * 0.4;
+}
+async function sbLer(caminho: string, signal: AbortSignal): Promise<any[] | null> {
+  try {
+    const r = await fetch(`${SB_URL}/rest/v1/${caminho}`, { headers: SB_SRV_HEADERS, signal });
+    if (!r.ok) {
+      console.log("RESULTADOS ler falhou:", caminho.split("?")[0], r.status, (await r.text().catch(() => "")).slice(0, 200));
+      return null;
+    }
+    const j = await r.json();
+    return Array.isArray(j) ? j : null;
+  } catch (e) {
+    console.log("RESULTADOS ler erro:", String((e as Error).message).slice(0, 200));
+    return null;
+  }
+}
+// Estado do jogo em `goals.resultados_auto` (a BD é que conta as tentativas;
+// aqui só se diz como acabou esta). 'manual' = já não se tenta mais.
+async function marcarResultadoAuto(jogoId: number, estado: "a_tentar" | "lancado" | "manual", motivo: string) {
+  try {
+    const r = await fetch(`${SB_URL}/rest/v1/resultados_auto?jogo_id=eq.${jogoId}`, {
+      method: "PATCH",
+      headers: { ...SB_SRV_HEADERS, Prefer: "return=minimal" },
+      body: JSON.stringify({
+        estado, motivo: motivo.slice(0, 300),
+        ...(estado === "lancado" ? { lancado_em: new Date().toISOString() } : {}),
+      }),
+    });
+    if (!r.ok) console.log("RESULTADOS marcar estado falhou:", jogoId, r.status);
+  } catch (e) {
+    console.log("RESULTADOS marcar estado erro:", String((e as Error).message).slice(0, 200));
+  }
+}
+/* A dívida de cada amigo da época depois deste jogo fechar — a MESMA conta do
+   `dividaAmigo()` da app (deve = golos da época × valor por golo; menos o que
+   está em `pagos_jogo`), e o mesmo `soEsteJogo` do `sbNotificarResultadoJogo`.
+   Se alguma leitura falhar, o aviso sai só com o resultado (lista vazia). */
+async function dividasDoJogo(
+  epoca: string, jogoId: number, signal: AbortSignal,
+): Promise<{ amigo: string; valor: number; soEsteJogo: boolean }[]> {
+  const ep = encodeURIComponent(epoca);
+  const [cfg, jogos, amigos] = await Promise.all([
+    sbLer("config?chave=eq.valor_por_golo&select=valor", signal),
+    sbLer(`jogos?epoca_nome=eq.${ep}&select=id,golos`, signal),
+    sbLer(`amigos?epoca_nome=eq.${ep}&select=id,nome`, signal),
+  ]);
+  if (!jogos || !amigos) return [];
+  const vpg = parseFloat(cfg?.[0]?.valor) || 1;   // o mesmo "|| 1" da app
+  const ids = jogos.map((j: any) => j.id);
+  const pagos = ids.length
+    ? await sbLer(`pagos_jogo?jogo_id=in.(${ids.join(",")})&select=jogo_id,amigo_id`, signal)
+    : [];
+  if (!pagos) return [];
+  const pagou = new Set(pagos.map((p: any) => `${p.jogo_id}|${p.amigo_id}`));
+  const g = (j: any) => (j.golos == null ? 0 : Number(j.golos) || 0);
+  const deve = jogos.reduce((a: number, j: any) => a + g(j), 0) * vpg;
+  const out: { amigo: string; valor: number; soEsteJogo: boolean }[] = [];
+  for (const am of amigos) {
+    const pago = jogos.reduce((a: number, j: any) => a + (pagou.has(`${j.id}|${am.id}`) ? g(j) * vpg : 0), 0);
+    const total = deve - pago;
+    if (total <= 0.01) continue;
+    const falta = jogos.filter((j: any) => g(j) > 0 && !pagou.has(`${j.id}|${am.id}`));
+    out.push({
+      amigo: String(am.nome), valor: Math.round(total * 100) / 100,
+      soEsteJogo: falta.length === 1 && falta[0].id === jogoId,
+    });
+  }
+  return out;
+}
+// Pela `push-notificar-goals`, que aceita a service role como chamada interna:
+// 'resultado_jogo' (o mesmo push do modal de editar, para todos) ou
+// 'resultado_manual' (só o admin: "lança este à mão").
+async function avisar(corpo: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+  try {
+    const r = await fetch(`${SB_URL}/functions/v1/push-notificar-goals`, {
+      method: "POST",
+      headers: { apikey: SB_SRV, Authorization: `Bearer ${SB_SRV}`, "Content-Type": "application/json" },
+      body: JSON.stringify(corpo),
+      signal,
+    });
+    return `push HTTP ${r.status} ${(await r.text().catch(() => "")).slice(0, 120)}`;
+  } catch (e) {
+    return `push erro ${String((e as Error).message).slice(0, 120)}`;
+  }
+}
+async function lancarResultados(pedidos: PedidoResultado[], signal: AbortSignal): Promise<Record<string, unknown>> {
+  const t0 = Date.now();
+  const QUEM = "automatico";
+  const atraso = new Map(pedidos.map((p) => [p.id, p.atraso_min]));
+  const rows = await sbLer(
+    `jogos?id=in.(${pedidos.map((p) => p.id).join(",")})` +
+      "&select=id,epoca_nome,data,hora,adversario,competicao,jornada,local,golos,resultado",
+    signal,
+  );
+  if (!rows) {
+    await registar("erro", { passo: "resultados", erro: "não consegui ler os jogos", ids: [...atraso.keys()] }, QUEM, "goals", false);
+    return { ok: false, erro: "não consegui ler os jogos" };
+  }
+  const feeds = new Map<string, ResFotmob>();
+  const relatorio: Record<string, unknown>[] = [];
+  for (const j of rows) {
+    const fim = async (estado: "a_tentar" | "lancado" | "manual", motivo: string, extra: Record<string, unknown> = {}) => {
+      await marcarResultadoAuto(j.id, estado, motivo);
+      relatorio.push({ id: j.id, adversario: j.adversario, data: j.data, estado, motivo, ...extra });
+    };
+    // Desistir de um jogo que AINDA não tem resultado: avisa o admin, senão
+    // ninguém dava por isso (deixou de se ir lá lançar à mão).
+    const paraOAdmin = async (motivo: string) => {
+      const push = await avisar({ tipo: "resultado_manual", adversario: j.adversario, resultado: motivo }, signal);
+      await fim("manual", motivo, { push });
+    };
+    if (j.golos != null) { await fim("manual", "já tinha resultado"); continue; }
+    if (!feeds.has(j.epoca_nome)) {
+      feeds.set(j.epoca_nome, await jogosDoFotmob(j.epoca_nome, signal, QUEM, "goals"));
+    }
+    const fm = feeds.get(j.epoca_nome)!;
+    if (!fm.ok) { await fim("a_tentar", `FotMob: ${fm.erro}`); continue; }
+    const doDia = fm.jogos
+      .filter((g) => g.data === j.data)
+      .map((g) => ({ g, sim: simClube(String(g.adversario ?? ""), String(j.adversario ?? "")) }))
+      .sort((a, b) => b.sim - a.sim);
+    if (!doDia.length) { await fim("a_tentar", "o FotMob não tem jogo nesse dia (mudou de data?)"); continue; }
+    const { g, sim } = doDia[0];
+    if (sim < 0.55) {
+      await paraOAdmin(`nesse dia o FotMob tem o Sporting contra "${g.adversario}"`);
+      continue;
+    }
+    const inicio = Date.parse(String(g.inicio ?? ""));
+    const espera = (atraso.get(j.id) ?? 180) * 60_000;
+    if (Number.isFinite(inicio) && Date.now() < inicio + espera) {
+      await fim("a_tentar", `ainda cedo: no FotMob o jogo começa às ${quandoLisboa(new Date(inicio))}`);
+      continue;
+    }
+    const m = g.marcador as { sporting: number; adversario: number } | undefined;
+    if (!m) {
+      if (g.marcadorFonte) await paraOAdmin(`o FotMob escreveu "(${g.marcadorFonte})", que não sei ler`);
+      else await fim("a_tentar", "o FotMob ainda não tem o resultado");
+      continue;
+    }
+    const resultado = j.local === "Fora" ? `${m.adversario}-${m.sporting}` : `${m.sporting}-${m.adversario}`;
+    let gravou: any[] | null = null;
+    try {
+      const r = await fetch(`${SB_URL}/rest/v1/jogos?id=eq.${j.id}&golos=is.null`, {
+        method: "PATCH",
+        headers: { ...SB_SRV_HEADERS, Prefer: "return=representation" },
+        body: JSON.stringify({ resultado, golos: m.sporting }),
+        signal,
+      });
+      gravou = r.ok ? await r.json() : null;
+      if (!r.ok) console.log("RESULTADOS gravar falhou:", j.id, r.status, (await r.text().catch(() => "")).slice(0, 200));
+    } catch (e) {
+      console.log("RESULTADOS gravar erro:", String((e as Error).message).slice(0, 200));
+    }
+    if (gravou == null) { await fim("a_tentar", "não consegui gravar o resultado"); continue; }
+    if (!gravou.length) { await fim("manual", "já tinha resultado (lançado à mão entretanto)"); continue; }
+    const dividas = await dividasDoJogo(j.epoca_nome, j.id, signal);
+    const push = await avisar({
+      tipo: "resultado_jogo", adversario: j.adversario, resultado, local: j.local, dividas,
+    }, signal);
+    await fim("lancado", `${resultado} (FotMob: "${g.marcadorFonte}")`, { resultado, golos: m.sporting, push });
+  }
+  const lancados = relatorio.filter((x) => x.estado === "lancado").length;
+  await registar(lancados || relatorio.every((x) => x.estado === "a_tentar") ? "ok" : "erro", {
+    passo: "resultados", ms: Date.now() - t0, lancados, jogos: relatorio,
+  }, QUEM, "goals", false);
+  return { ok: true, lancados, jogos: relatorio };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   const json = (body: unknown, status = 200) =>
@@ -1314,6 +1565,18 @@ Deno.serve(async (req) => {
 
   try {
     console.log("CALENDARIO start");
+    // ── RESULTADOS AUTOMÁTICOS: só o pg_cron, com a service role ──
+    // (ver `lancarResultados`). Nunca vem do browser — a service role não
+    // está em nenhuma app; o JWT do admin continua a cair no caminho normal.
+    const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
+    if (bearer && bearer === SB_SRV) {
+      quem = "automatico";
+      const body = await req.json().catch(() => ({}));
+      if (body?.modo !== "resultados") return json({ error: "modo desconhecido" }, 400);
+      const pedidos = lerPedidosResultados(body?.jogos);
+      if (!pedidos.length) return json({ ok: true, lancados: 0, jogos: [] });
+      return json(await lancarResultados(pedidos, ctrl.signal));
+    }
     const auth = await ehAdmin(authHeader, ctrl.signal);
     quem = auth.email;
     if (!auth.ok) {

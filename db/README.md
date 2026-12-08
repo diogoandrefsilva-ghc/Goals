@@ -105,6 +105,17 @@ Numa BD limpa (ou pela primeira vez, neste projeto):
     sem ela o botão "Relembrar" avisa que falta correr o ficheiro e mais
     nada muda. Nota: já está incluída no `schema.sql`/`functions.sql`
     atuais; isto é só para as BD que já existiam antes.
+15. `resultados-auto.sql` — opcional: **resultados automáticos**. Um
+    `pg_cron` de 5 em 5 min procura jogos que já acabaram sem resultado
+    (2h10 depois do início nos que acabam aos 90', 3h nos que podem ir a
+    prolongamento) e manda a `calendario-sporting` lê-los no FotMob, gravá-los
+    e avisar toda a gente (o mesmo push do modal de editar). Tabela
+    `goals.resultados_auto` (uma linha por jogo tentado, para diagnóstico).
+    Precisa do `push-notificacoes.sql` (pg_cron/pg_net) e do secret
+    `service_role_key` na Vault (passo manual 4). **Faz o deploy das Edge
+    Functions `push-notificar-goals` e `calendario-sporting` ANTES** de o
+    correr. Idempotente. Para desligar:
+    `SELECT cron.unschedule('goals-resultados-auto');`
 
 ## Passos manuais (fora do SQL Editor)
 
@@ -203,6 +214,10 @@ telefone/WhatsApp, e a pessoa entra e troca-a em Definições › Conta
   escreve só `lembrado_em`, e só num pedido dele ainda pendente) + o
   `pedpag_guard_ins` que recusa pedidos pendentes repetidos. Recomendado,
   tolerante.
+- **resultados-auto.sql** — `goals.resultados_auto` + `resultado_atraso_min`
+  (2h10/3h) + `resultados_auto_devidos()` + `resultados_auto_disparar()` (o
+  que o pg_cron `goals-resultados-auto` corre). Ver a secção "Resultados
+  automáticos" no `CLAUDE.md`. Opcional.
 
 ## Modelo de permissões
 

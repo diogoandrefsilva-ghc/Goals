@@ -262,7 +262,46 @@ estava em `goals.jogos`.
   não é uma chamada à IA: vai só para o `sync_log`, **nunca para o `ia_uso`**.
 - O feed pede para ser lido no máximo de 6 em 6 horas (`REFRESH-INTERVAL`); um
   toque do admin de vez em quando fica muito abaixo disso. Não automatizar
-  isto para um intervalo mais curto.
+  isto para um intervalo mais curto. A única leitura automática são os
+  resultados (secção abaixo), e essa só acontece em dias de jogo: uma leitura
+  à hora certa, mais umas poucas espaçadas se o marcador ainda lá não estiver.
+
+### Resultados automáticos (`db/resultados-auto.sql`, `lancarResultados`)
+O resultado de cada jogo entra **sozinho e sem confirmação** (decisão do dono,
+08/12/2026: o FotMob é fiável e, à hora a que se lê, o jogo já acabou). O
+marcador vem no título de cada jogo do mesmo ICS (`Casa - Fora (2-1)`) — sem
+IA, sem custo.
+- **Quem decide quando é a BD.** Um `pg_cron` (`goals-resultados-auto`, de 5
+  em 5 min) corre `goals.resultados_auto_disparar()`, que só chama a Edge
+  Function se houver um jogo "devido" (`resultados_auto_devidos()`): sem
+  resultado, com adversário, não por definir/potencial, e já passado o atraso
+  desde o início (`resultado_atraso_min`): **2h10** na Liga, na fase de liga
+  da Champions (`J1`…`J8`) e nas primeiras mãos; **3h** no resto (pode haver
+  prolongamento/penáltis). Na dúvida, 3h. Repete de 30 em 30 min (5 vezes) se
+  o FotMob ainda não tiver o marcador, depois de 6 em 6 h, e desiste ao fim de
+  4 dias. Conta a tentativa ANTES de chamar.
+- **A Edge Function** (`calendario-sporting`, `modo: "resultados"`) só aceita
+  a **service role** no Authorization — a mesma da Vault que a
+  `push-retry-goals` usa. Emparelha pelo **dia** e confirma o adversário
+  (`simClube` = o `_calSim` da app); volta a verificar o relógio com a hora do
+  FotMob (o jogo pode ter mudado de hora); grava com `golos=is.null` no filtro
+  (não pisa o que o admin lançou à mão).
+- **Orientação do `resultado`:** é a da APP, não a do FotMob — Sporting
+  primeiro em Casa **e em Neutro** (é assim que as finais estão gravadas),
+  adversário primeiro só em Fora. O FotMob põe a equipa da casa primeiro, e
+  numa final o Sporting pode vir em segundo; por isso o parser guarda o
+  marcador já como `{sporting, adversario}` e a `lancarResultados` reescreve-o
+  com o `local` do jogo cá.
+- **Penáltis:** o marcador oficial inclui o prolongamento e não o desempate,
+  que é a regra do pote (final da Taça 24/25, 3-1 a.p. → 3 golos; final da
+  Taça da Liga, 1-1 e penáltis → 1). Só se aceita **um** parênteses com dois
+  números; qualquer outra coisa ("1-1, 4-3 pen", "(1-1) (4-3)") fica para o
+  admin, com um push só para ele (`resultado_manual`).
+- **O aviso** é o mesmo `resultado_jogo` do modal de editar. Aqui a dívida de
+  cada amigo é calculada no SERVIDOR (`dividasDoJogo`, a mesma conta do
+  `dividaAmigo()`); se mudares essa conta na app, muda lá também.
+- **Diagnóstico:** `goals.resultados_auto` (estado `a_tentar`/`lancado`/
+  `manual` + `motivo`) e `goals.sync_log` com `quem = 'automatico'`.
 
 ### A parte do Gemini — só as rondas sem adversário
 - Quem procura é a Edge Function **`calendario-sporting`** (ficheiro
@@ -355,7 +394,8 @@ estava em `goals.jogos`.
   Uma data **provisória** do FotMob (`confirmado: false`) também vem
   desmarcada: se cá estiver a data certa escrita à mão, não se desfaz por
   omissão.
-- Resultados **não** são importados — de propósito. O botão faz quatro coisas:
+- O **botão** não importa resultados: esses entram sozinhos, por outro caminho
+  (ver "Resultados automáticos" abaixo). O botão faz quatro coisas:
   criar jogos, preencher adversários sorteados, corrigir datas e completar
   hora/estádio (`jogos.hora`/`jogos.estadio`, migração `db/jogo-hora-estadio.sql`,
   tolerante — sem ela essa parte fica de fora e mais nada muda). A Edge
