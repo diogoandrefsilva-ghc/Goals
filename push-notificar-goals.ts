@@ -101,6 +101,25 @@ const ADMIN_EMAIL = "diogo.andre.f.silva@gmail.com";
 
 webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE);
 
+// A service role, venha ela como vier. O pg_cron (e a `calendario-sporting`,
+// que reencaminha o que o cron lhe mandou) traz o JWT `service_role` ANTIGO
+// da Vault; a `SUPABASE_SERVICE_ROLE_KEY` deste ambiente passou a ser a chave
+// NOVA (`sb_secret_…`) — nunca são iguais, e só o `=== SB_SRV` recusava tudo.
+// Um JWT com `role: service_role` também conta: a assinatura já a verificou o
+// gateway (verify_jwt LIGADO — um JWT forjado nem chega aqui; com
+// --no-verify-jwt isto deixava de ser seguro). Mesmo critério da `disney-vigia`.
+function ehServiceRole(tok: string): boolean {
+  if (!tok) return false;
+  if (SB_SRV && tok === SB_SRV) return true;
+  try {
+    const p = tok.split(".")[1] || "";
+    const c = JSON.parse(atob(p.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (p.length % 4)) % 4)));
+    return c?.role === "service_role";
+  } catch {
+    return false;
+  }
+}
+
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, apikey, content-type",
@@ -321,7 +340,7 @@ Deno.serve(async (req) => {
     // Chamada INTERNA com a service role: os resultados automáticos da
     // `calendario-sporting` (pg_cron). Conta como o admin, mas SÓ para
     // 'resultado_jogo' e 'resultado_manual' — os únicos avisos que ela manda.
-    const interno = !!SB_SRV && auth.replace(/^Bearer\s+/i, "").trim() === SB_SRV;
+    const interno = ehServiceRole(auth.replace(/^Bearer\s+/i, "").trim());
     const emailChamador = interno ? ADMIN_EMAIL : await emailDoToken(auth);
     if (!emailChamador) return json({ error: "não autorizado" }, 403);
 

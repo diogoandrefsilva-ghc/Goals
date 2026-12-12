@@ -302,6 +302,19 @@ IA, sem custo.
   `dividaAmigo()`); se mudares essa conta na app, muda lá também.
 - **Diagnóstico:** `goals.resultados_auto` (estado `a_tentar`/`lancado`/
   `manual` + `motivo`) e `goals.sync_log` com `quem = 'automatico'`.
+- **A service role tem duas caras — nunca comparar só com `=== SB_SRV`.**
+  A Vault (`service_role_key`, a que o pg_cron manda) tem o JWT
+  `service_role` ANTIGO; dentro das Edge Functions a
+  `SUPABASE_SERVICE_ROLE_KEY` passou a ser a chave NOVA `sb_secret_…`. Nunca
+  são iguais: entre 08/12 e 12/12/2026 todas as chamadas do cron levaram 403
+  (`sync_log` `passo: "autorizacao"`, `resultados_auto` parado em
+  `a_tentar`), e a `push-retry-goals` nunca tinha passado da porta desde
+  agosto. As três funções usam agora `ehServiceRole()` (aceita também um JWT
+  com `role: service_role` — seguro só porque estão com verify_jwt LIGADO, o
+  gateway já verificou a assinatura; é o critério da `disney-vigia`). A
+  chamada interna à `push-notificar-goals` leva o JWT que o cron mandou, não
+  a `sb_secret_…` (não é um JWT, o gateway recusava-a). Ordem de deploy:
+  `push-notificar-goals` → `calendario-sporting` → `push-retry-goals`.
 
 ### A parte do Gemini — só as rondas sem adversário
 - Quem procura é a Edge Function **`calendario-sporting`** (ficheiro

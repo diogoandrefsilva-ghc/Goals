@@ -987,6 +987,27 @@ async function fecharAnalise(
   }
 }
 
+/* A chamada interna do pg_cron (resultados automáticos). O que lá vem é o JWT
+   `service_role` ANTIGO, guardado na Vault (`service_role_key`); mas a
+   `SUPABASE_SERVICE_ROLE_KEY` que este ambiente injeta passou a ser a chave
+   NOVA (`sb_secret_…`) — as duas nunca são iguais, e o `=== SB_SRV` sozinho
+   recusava todas as chamadas do cron (403 "não autorizado", 08-12/12/2026).
+   Aceita-se também um JWT com `role: service_role`: a assinatura já a
+   verificou o gateway, porque esta função está com verify_jwt LIGADO (um JWT
+   forjado nem chega aqui). Se algum dia se fizer deploy com --no-verify-jwt,
+   isto deixa de ser seguro. É o mesmo critério da `disney-vigia`. */
+function ehServiceRole(tok: string): boolean {
+  if (!tok) return false;
+  if (SB_SRV && tok === SB_SRV) return true;
+  try {
+    const p = tok.split(".")[1] || "";
+    const c = JSON.parse(atob(p.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (p.length % 4)) % 4)));
+    return c?.role === "service_role";
+  } catch {
+    return false;
+  }
+}
+
 /* Só o admin. Ao contrário da `fatura-restaurante` (que aceita qualquer
    `allowed_users` do SplitBill), esta função serve duas apps com schemas
    diferentes e escreve calendário — o email do admin é o mesmo nas duas, por
@@ -1448,11 +1469,14 @@ async function dividasDoJogo(
 // Pela `push-notificar-goals`, que aceita a service role como chamada interna:
 // 'resultado_jogo' (o mesmo push do modal de editar, para todos) ou
 // 'resultado_manual' (só o admin: "lança este à mão").
-async function avisar(corpo: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+// Leva no Authorization o MESMO JWT service_role que o pg_cron mandou
+// (`tok`), não o SB_SRV: a `sb_secret_…` não é um JWT e o gateway de uma
+// função com verify_jwt ligado recusa-a antes de ela correr.
+async function avisar(corpo: Record<string, unknown>, tok: string, signal: AbortSignal): Promise<string> {
   try {
     const r = await fetch(`${SB_URL}/functions/v1/push-notificar-goals`, {
       method: "POST",
-      headers: { apikey: SB_SRV, Authorization: `Bearer ${SB_SRV}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify(corpo),
       signal,
     });
@@ -1461,7 +1485,9 @@ async function avisar(corpo: Record<string, unknown>, signal: AbortSignal): Prom
     return `push erro ${String((e as Error).message).slice(0, 120)}`;
   }
 }
-async function lancarResultados(pedidos: PedidoResultado[], signal: AbortSignal): Promise<Record<string, unknown>> {
+async function lancarResultados(
+  pedidos: PedidoResultado[], tok: string, signal: AbortSignal,
+): Promise<Record<string, unknown>> {
   const t0 = Date.now();
   const QUEM = "automatico";
   const atraso = new Map(pedidos.map((p) => [p.id, p.atraso_min]));
@@ -1484,7 +1510,7 @@ async function lancarResultados(pedidos: PedidoResultado[], signal: AbortSignal)
     // Desistir de um jogo que AINDA não tem resultado: avisa o admin, senão
     // ninguém dava por isso (deixou de se ir lá lançar à mão).
     const paraOAdmin = async (motivo: string) => {
-      const push = await avisar({ tipo: "resultado_manual", adversario: j.adversario, resultado: motivo }, signal);
+      const push = await avisar({ tipo: "resultado_manual", adversario: j.adversario, resultado: motivo }, tok, signal);
       await fim("manual", motivo, { push });
     };
     if (j.golos != null) { await fim("manual", "já tinha resultado"); continue; }
@@ -1534,7 +1560,7 @@ async function lancarResultados(pedidos: PedidoResultado[], signal: AbortSignal)
     const dividas = await dividasDoJogo(j.epoca_nome, j.id, signal);
     const push = await avisar({
       tipo: "resultado_jogo", adversario: j.adversario, resultado, local: j.local, dividas,
-    }, signal);
+    }, tok, signal);
     await fim("lancado", `${resultado} (FotMob: "${g.marcadorFonte}")`, { resultado, golos: m.sporting, push });
   }
   const lancados = relatorio.filter((x) => x.estado === "lancado").length;
@@ -1569,13 +1595,13 @@ Deno.serve(async (req) => {
     // (ver `lancarResultados`). Nunca vem do browser — a service role não
     // está em nenhuma app; o JWT do admin continua a cair no caminho normal.
     const bearer = authHeader.replace(/^Bearer\s+/i, "").trim();
-    if (bearer && bearer === SB_SRV) {
+    if (ehServiceRole(bearer)) {
       quem = "automatico";
       const body = await req.json().catch(() => ({}));
       if (body?.modo !== "resultados") return json({ error: "modo desconhecido" }, 400);
       const pedidos = lerPedidosResultados(body?.jogos);
       if (!pedidos.length) return json({ ok: true, lancados: 0, jogos: [] });
-      return json(await lancarResultados(pedidos, ctrl.signal));
+      return json(await lancarResultados(pedidos, bearer, ctrl.signal));
     }
     const auth = await ehAdmin(authHeader, ctrl.signal);
     quem = auth.email;
