@@ -2046,6 +2046,23 @@ function _calEmparelharPendentes(sugs, orfas, pendentes) {
     });
     if (alvo) { map.set(si, alvo); usados.add(alvo.id); }
   });
+  // Terceira passagem, só para jogos SEM jornada (as Taças e as eliminatórias
+  // europeias — o FotMob não a dá): a ronda foi ANTECIPADA em relação à janela
+  // gravada. Foi o que aconteceu aos oitavos da Taça 26/27: a ronda estava a
+  // 12-14/01, o jogo (Atlético) foi a 16/12, entrou como jogo novo sem jornada
+  // e a ronda ficou para trás como potencial. Casa com a primeira ronda
+  // pendente da mesma prova que ainda está para vir, até 45 dias depois; o
+  // admin vê-o como "preencher" essa ronda, e confirma ou não.
+  orfas.filter(si => !map.has(si) && !String(sugs[si].jornada || '').trim())
+    .sort((a, b) => String(sugs[a].data).localeCompare(String(sugs[b].data)))
+    .forEach(si => {
+      const s = sugs[si];
+      const alvo = pendentes
+        .filter(j => !usados.has(j.id) && _calNormComp(j.competicao) === _calNormComp(s.competicao)
+          && j.data > s.data && _calDias(s.data, j.data) <= 45)
+        .sort((a, b) => String(a.data).localeCompare(String(b.data)))[0];
+      if (alvo) { map.set(si, alvo); usados.add(alvo.id); }
+    });
   return map;
 }
 

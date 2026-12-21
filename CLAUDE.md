@@ -249,6 +249,11 @@ estava em `goals.jogos`.
   prova — senão vai vazia. Nas Taças vai sempre vazia, por isso um jogo de Taça
   do FotMob emparelha com um potencial/por definir pela **janela de datas**
   (`_calEmparelharPendentes`, 2.ª passagem), e a jornada gravada mantém-se.
+  Se a ronda foi **antecipada** (o jogo cai antes da janela gravada), a 3.ª
+  passagem casa-o com a primeira ronda pendente da mesma prova até 45 dias
+  depois — sem ela, os oitavos da Taça 26/27 (Atlético, 16/12, com a ronda
+  gravada a 12-14/01) entraram como jogo novo sem jornada e deixaram a ronda
+  fantasma.
 - **Local:** `Sporting CP - X` → Casa, `X - Sporting CP` → Fora; Neutro quando o
   Sporting é "visitado" fora de Alvalade, ou numa Taça num estádio da lista
   `NEUTRO` (Jamor, Leiria, Algarve, Aveiro).
